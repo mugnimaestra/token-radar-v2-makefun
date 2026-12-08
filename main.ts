@@ -3,10 +3,13 @@
 // so the exact code audited in dossier.json produces /output/board.json and /output/data.js.
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildRadar, validateBoard, verifyIntegrity } from './lib/pipeline.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
+
+const require = createRequire(import.meta.url);
+const RadarEngine = require('./dashboard/engine.js');
 
 const REPO_ROOT = fileURLToPath(new URL('.', import.meta.url));
 const TEXT_MAX_BYTES = 65_536;
@@ -64,15 +67,180 @@ if (!existsSync(inputPath)) {
 
 const outputDir = readFlag('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 const snapshot = parseSnapshot(readFileSync(inputPath, 'utf8'));
-const { board, radar } = buildRadar(snapshot);
+function validateBoard(board: Array<Record<string, unknown>>, snapshot: { protocols: Array<{ slug: string }>; watchlist: string[] }): string | null {
+  if (!Array.isArray(board) || board.length < 100 || board.length > 4000) return `bad row count ${board?.length}`;
+  const snapSlugs = new Set(snapshot.protocols.map((p) => p.slug));
+  const seen = new Set<string>();
+  let prev = Infinity;
+  let allSame = true;
+  for (let i = 0; i < board.length; i++) {
+    const r = board[i]!;
+    const slug = String(r.slug);
+    if (!snapSlugs.has(slug) || seen.has(slug)) return `bad/dup slug ${slug}`;
+    seen.add(slug);
+    const val = r.implied_value_usd as number;
+    if (r.rank !== i + 1 || !Number.isSafeInteger(val) || val < 1 || val > prev) return `rank/val fail ${slug}`;
+    if (i > 0 && val !== board[0]!.implied_value_usd) allSame = false;
+    prev = val;
+    const steps = r.farm_steps as string[];
+    if (!Array.isArray(steps) || steps.length < 3 || steps.length > 12) return `farm_steps count ${slug}`;
+    for (const s of steps) {
+      const n = String(s).trim().length;
+      if (n < 20 || n > 600) return `farm_step len ${n} ${slug}`;
+    }
+  }
+  if (allSame) return 'identical implied values';
+  for (const w of snapshot.watchlist) if (!seen.has(w)) return `missing watchlist ${w}`;
+  return null;
+}
 
-const boardErr = validateBoard(board as Array<Record<string, unknown>>, snapshot);
+function buildRadarPayload(snapshot: {
+  as_of: string;
+  source: string;
+  floor_usd: number;
+  protocols: Array<Record<string, unknown>>;
+  watchlist: string[];
+}) {
+  const E = RadarEngine;
+  const cfg = { ...E.DEFAULT_CFG };
+  const asOf = snapshot.as_of;
+  const parts = E.classifyUniverse(snapshot);
+  const bySlug = (a: { slug: string }, b: { slug: string }) => (a.slug < b.slug ? -1 : 1);
+  const byDate = (a: { listed_at: string; slug: string }, b: { listed_at: string; slug: string }) =>
+    a.listed_at < b.listed_at ? -1 : a.listed_at > b.listed_at ? 1 : bySlug(a, b);
+  const byTvl = (a: { tvl_usd: number; slug: string }, b: { tvl_usd: number; slug: string }) =>
+    b.tvl_usd - a.tvl_usd || bySlug(a, b);
+
+  const liveClean = parts.live
+    .filter((p: { mcap_usd: number | null; tvl_usd: number }) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && E.exclusionReason(p) === null)
+    .sort(bySlug);
+  const cleanAll = parts.live.filter((p: unknown) => E.exclusionReason(p) === null).concat(parts.watchlist, parts.early, parts.quarantine);
+  const cleanDated = cleanAll.filter((p: { listed_at: string | null }) => p.listed_at !== null);
+  const medAge = Math.round(E.median(cleanDated.map((p: { listed_at: string }) => E.ageDays(asOf, p.listed_at))));
+  const vCols = ['1', 'tvl', 'g7', 'age', 'ch'];
+  const oCols = ['1', 'age', 'cat', 'tvl', 'g7'];
+  const l2v = [0, cfg.tvl_l2, cfg.aux_l2, cfg.aux_l2, cfg.aux_l2];
+
+  const vW: number[] = E.fitHuberRidge(
+    liveClean.map((p: unknown) => E.valueFeatures(p, asOf, medAge, vCols)),
+    liveClean.map((p: { mcap_usd: number }) => Math.log10(p.mcap_usd)),
+    cfg.huber_delta,
+    l2v,
+  );
+  const cm = E.buildCategoryOddsMap(cleanDated, cfg.odds_cat_k);
+  const oW: number[] = E.fitLogisticRidge(
+    cleanDated.map((p: unknown) => E.oddsFeatures(p, asOf, medAge, cm, oCols)),
+    cleanDated.map((p: unknown) => (E.hasTokenRecord(p) ? 1 : 0)),
+    cfg.odds_l2,
+  );
+
+  const stAll = liveClean.map((p: { mcap_usd: number }) => Math.abs(Math.log10(p.mcap_usd) - E.starterLog10(p, asOf)));
+  const dL = liveClean.filter((p: { listed_at: string | null }) => p.listed_at !== null).sort(byDate);
+  const stWf = dL.slice(Math.floor(dL.length * 0.7)).map((p: { mcap_usd: number }) => Math.abs(Math.log10(p.mcap_usd) - E.starterLog10(p, asOf)));
+
+  const valAbl = [
+    { label: 'Starter Linear (0.25x TVL)', kept: false, note: 'House baseline', cv: E.evalErrs(stAll), wf: E.evalErrs(stWf) },
+    E.evaluateValueCandidate(liveClean, asOf, medAge, 'Huber Size Curve (log TVL)', ['1', 'tvl'], 0, cfg.huber_delta, [0, 0], true, 'Sub-linear TVL fit'),
+    E.evaluateValueCandidate(liveClean, asOf, medAge, 'Huber TVL + Category Shrunk', ['1', 'tvl'], 10, cfg.huber_delta, [0, 0], false, 'Rejected: hurts 5F-CV'),
+    E.evaluateValueCandidate(liveClean, asOf, medAge, 'Huber-Ridge (TVL+7d+Age+Ch)', vCols, 0, cfg.huber_delta, l2v, true, 'Selected: best 5F & WF'),
+  ];
+  const oddsAbl = [
+    E.evaluateOddsCandidate(cleanDated, asOf, medAge, 'Age Only', ['1', 'age'], cfg.odds_cat_k, cfg.odds_l2, false, 'Weak WF separation'),
+    E.evaluateOddsCandidate(cleanDated, asOf, medAge, 'Category EB Only', ['1', 'cat'], cfg.odds_cat_k, cfg.odds_l2, false, 'Misses tenure curve'),
+    E.evaluateOddsCandidate(cleanDated, asOf, medAge, 'Age + Category EB + TVL', ['1', 'age', 'cat', 'tvl'], cfg.odds_cat_k, cfg.odds_l2, false, 'Strong core trio'),
+    E.evaluateOddsCandidate(cleanDated, asOf, medAge, 'Full Odds (Age+Cat+TVL+7d)', oCols, cfg.odds_cat_k, cfg.odds_l2, true, 'Selected: best AUC/Brier'),
+  ];
+  const p80 = valAbl[3].cv.p80_log10;
+
+  const scoreOne = (p: Record<string, unknown>, tier: 'watchlist' | 'early') => {
+    const vf = E.valueFeatures(p, asOf, medAge, vCols);
+    const cond = Math.max(1, Math.round(10 ** E.dot(vW, vf)));
+    const odds = +E.sigmoid(E.dot(oW, E.oddsFeatures(p, asOf, medAge, cm, oCols))).toFixed(4);
+    const ev = Math.max(1, Math.round(cond * (odds ** cfg.odds_weight)));
+    return {
+      slug: p.slug, name: p.name, tier, category: p.category, chains: (p.chains as string[]).slice(),
+      tvl_usd: p.tvl_usd, change_7d: p.change_7d, mcap_usd: p.mcap_usd, listed_at: p.listed_at,
+      gecko_id: p.gecko_id, symbol: p.symbol, age_days: E.ageDays(asOf, p.listed_at),
+      size_base_usd: Math.max(1, Math.round(10 ** (vW[0]! + vW[1]! * vf[1]))),
+      g7_mult: +(10 ** (vW[2]! * vf[2])).toFixed(3),
+      age_mult: +(10 ** (vW[3]! * vf[3])).toFixed(3),
+      ch_mult: +(10 ** (vW[4]! * vf[4])).toFixed(3),
+      conditional_value_usd: cond, token_odds: odds, implied_value_usd: ev, vf,
+    };
+  };
+
+  const scored = parts.watchlist.map((p: Record<string, unknown>) => scoreOne(p, 'watchlist'))
+    .concat(parts.early.map((p: Record<string, unknown>) => scoreOne(p, 'early')));
+  scored.sort((a: { implied_value_usd: number; tvl_usd: number; slug: string }, b: { implied_value_usd: number; tvl_usd: number; slug: string }) =>
+    b.implied_value_usd - a.implied_value_usd || byTvl(a, b));
+  E.computeBootstrapRanges(scored, liveClean, asOf, medAge, vCols, l2v, p80, cfg);
+
+  const board: Array<Record<string, unknown>> = [];
+  const rows: Array<Record<string, unknown>> = [];
+  let farmN = 0, watchN = 0, totEv = 0, totTvl = 0;
+  scored.forEach((r: Record<string, unknown>, i: number) => {
+    const rank = i + 1;
+    const farm = E.buildFarmPlan(r, r.implied_value_usd, r.conditional_value_usd, r.token_odds, cfg);
+    if (farm.verdict === 'FARM') farmN++;
+    else if (farm.verdict === 'WATCH') watchN++;
+    totEv += r.implied_value_usd as number;
+    totTvl += r.tvl_usd as number;
+    const { vf: _vf, ...cleanR } = r;
+    board.push({ rank, ...cleanR, token_status: 'pre-token', farm_verdict: farm.verdict, farm_net_per_hour: farm.net_per_hour, farm_steps: farm.steps.map((s: { text: string }) => s.text) });
+    const { steps: _st, ...fb } = farm;
+    rows.push({ rank, ...cleanR, farm: fb });
+  });
+
+  const calPeers = liveClean.map((p: Record<string, unknown>) => ({
+    slug: p.slug, name: p.name, category: p.category, chains: p.chains, tvl_usd: p.tvl_usd,
+    mcap_usd: p.mcap_usd, change_7d: p.change_7d, listed_at: p.listed_at, ratio: +((p.mcap_usd as number) / (p.tvl_usd as number)).toFixed(4),
+  }));
+  const liveRows = parts.live
+    .map((p: Record<string, unknown>) => ({
+      slug: p.slug, name: p.name, category: p.category, chains: p.chains, tvl_usd: p.tvl_usd,
+      mcap_usd: p.mcap_usd, symbol: p.symbol, change_7d: p.change_7d, listed_at: p.listed_at,
+      in_cal: (p.mcap_usd as number | null) !== null && (p.mcap_usd as number) > 0 && E.exclusionReason(p) === null,
+    }))
+    .sort((a: { mcap_usd: number | null; tvl_usd: number; slug: string }, b: { mcap_usd: number | null; tvl_usd: number; slug: string }) =>
+      (b.mcap_usd || 0) - (a.mcap_usd || 0) || byTvl(a, b));
+  const quarRows = parts.quarantine
+    .map((p: Record<string, unknown>) => ({ slug: p.slug, name: p.name, category: p.category, chains: p.chains, tvl_usd: p.tvl_usd, change_7d: p.change_7d, listed_at: p.listed_at, reason: p.quarantine_reason }))
+    .sort(byTvl);
+  const exclRows = parts.excluded
+    .map((p: Record<string, unknown>) => ({ slug: p.slug, name: p.name, category: p.category, chains: p.chains, tvl_usd: p.tvl_usd, change_7d: p.change_7d, reason: p.exclusion_reason }))
+    .sort(byTvl);
+  const catSummary = Object.entries(cm.rates as Record<string, { pos: number; total: number; shrunk_rate: number }>)
+    .filter(([, v]) => v.total >= 8)
+    .map(([category, v]) => ({ category, pos: v.pos, total: v.total, shrunk_rate: +(v.shrunk_rate * 100).toFixed(1) }))
+    .sort((a, b) => b.shrunk_rate - a.shrunk_rate || b.total - a.total);
+
+  return {
+    board,
+    radar: {
+      as_of: asOf, source: snapshot.source, floor_usd: snapshot.floor_usd, model_version: E.MODEL_VERSION, cfg, med_age_days: medAge,
+      value_weights: vW.map((w) => +w.toFixed(6)), odds_weights: oW.map((w) => +w.toFixed(6)), cat_odds_summary: catSummary,
+      validation: { value: valAbl, odds: oddsAbl, p80_log10: p80 },
+      counts: { total: snapshot.protocols.length, watchlist: parts.watchlist.length, early: parts.early.length, ranked: rows.length, quarantine: quarRows.length, live: liveRows.length, live_cal: calPeers.length, excluded: exclRows.length, farm: farmN, watch: watchN, skip: rows.length - farmN - watchN },
+      totals: { implied_usd: totEv, tvl_usd: totTvl }, cal_peers: calPeers, rows, quarantine: quarRows, live: liveRows, excluded: exclRows,
+    },
+  };
+}
+
+const { board, radar } = buildRadarPayload(snapshot as {
+  as_of: string;
+  source: string;
+  floor_usd: number;
+  protocols: Array<Record<string, unknown>>;
+  watchlist: string[];
+});
+
+const boardErr = validateBoard(board, snapshot as { protocols: Array<{ slug: string }>; watchlist: string[] });
 if (boardErr !== null) {
   process.stderr.write(`token-radar-v2: board validation failed: ${boardErr}\n`);
   process.exit(1);
 }
 
-const integrity = verifyIntegrity(radar);
+const integrity = RadarEngine.verifyIntegrity(radar);
 if (!integrity.ok) {
   process.stderr.write(`token-radar-v2: live integrity verification failed: ${JSON.stringify(integrity)}\n`);
   process.exit(1);
