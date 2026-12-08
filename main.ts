@@ -118,14 +118,13 @@ function buildRadarPayload(snapshot: {
   const cleanDated = cleanAll.filter((p: { listed_at: string | null }) => p.listed_at !== null);
   const medAge = Math.round(E.median(cleanDated.map((p: { listed_at: string }) => E.ageDays(asOf, p.listed_at))));
   const vCols = ['1', 'tvl', 'g7', 'age', 'ch'];
-  const oCols = ['1', 'age', 'cat', 'tvl', 'g7'];
-  const l2v = [0, cfg.tvl_l2, cfg.aux_l2, cfg.aux_l2, cfg.aux_l2];
+  const oCols = ['1', 'age_log', 'age_lin', 'cat', 'tvl', 'g7'];
 
   const vW: number[] = E.fitHuberRidge(
     liveClean.map((p: unknown) => E.valueFeatures(p, asOf, medAge, vCols)),
     liveClean.map((p: { mcap_usd: number }) => Math.log10(p.mcap_usd)),
     cfg.huber_delta,
-    l2v,
+    cfg.value_l2,
   );
   const cm = E.buildCategoryOddsMap(cleanDated, cfg.odds_cat_k);
   const oW: number[] = E.fitLogisticRidge(
@@ -140,15 +139,42 @@ function buildRadarPayload(snapshot: {
 
   const valAbl = [
     { label: 'Starter Linear (0.25x TVL)', kept: false, note: 'House baseline', cv: E.evalErrs(stAll), wf: E.evalErrs(stWf) },
-    E.evaluateValueCandidate(liveClean, asOf, medAge, 'Huber Size Curve (log TVL)', ['1', 'tvl'], 0, cfg.huber_delta, [0, 0], true, 'Sub-linear TVL fit'),
-    E.evaluateValueCandidate(liveClean, asOf, medAge, 'Huber TVL + Category Shrunk', ['1', 'tvl'], 10, cfg.huber_delta, [0, 0], false, 'Rejected: hurts 5F-CV'),
-    E.evaluateValueCandidate(liveClean, asOf, medAge, 'Huber-Ridge (TVL+7d+Age+Ch)', vCols, 0, cfg.huber_delta, l2v, true, 'Selected: best 5F & WF'),
+    E.evaluateValueCandidate(liveClean, asOf, medAge, 'Huber Size Curve (log TVL)', ['1', 'tvl'], 0, cfg.huber_delta, 0, true, 'Sub-linear TVL fit'),
+    E.evaluateValueCandidate(liveClean, asOf, medAge, 'Huber TVL + Category Shrunk', ['1', 'tvl'], 10, cfg.huber_delta, 0, false, 'Rejected: hurts 5F-CV'),
+    E.evaluateValueCandidate(liveClean, asOf, medAge, 'Huber-Ridge (TVL+7d+Age+Ch)', vCols, 0, cfg.huber_delta, cfg.value_l2, true, 'Selected: best 5F & WF'),
   ];
+  const evaluateOddsCandidate = (
+    cleanSet: Array<Record<string, unknown>>,
+    label: string,
+    cols: string[],
+    kept: boolean,
+    note: string,
+  ) => {
+    const ord = cleanSet.slice().sort((a, b) => ((E.hasTokenRecord(a) ? 1 : 0) - (E.hasTokenRecord(b) ? 1 : 0)) || bySlug(a as { slug: string }, b as { slug: string }));
+    const folds: Array<Array<Record<string, unknown>>> = [[], [], [], [], []];
+    ord.forEach((p, i) => folds[i % 5]!.push(p));
+    const runSplit = (tr: Array<Record<string, unknown>>, te: Array<Record<string, unknown>>) => {
+      const m = E.buildCategoryOddsMap(tr, cfg.odds_cat_k);
+      const w = E.fitLogisticRidge(tr.map((p) => E.oddsFeatures(p, asOf, medAge, m, cols)), tr.map((p) => (E.hasTokenRecord(p) ? 1 : 0)), cfg.odds_l2);
+      return { yt: te.map((p) => (E.hasTokenRecord(p) ? 1 : 0)), yp: te.map((p) => E.sigmoid(E.dot(w, E.oddsFeatures(p, asOf, medAge, m, cols)))) };
+    };
+    const cvY: number[] = [], cvP: number[] = [];
+    for (let f = 0; f < 5; f++) {
+      const r = runSplit(folds.flatMap((a, j) => (j === f ? [] : a)), folds[f]!);
+      cvY.push(...r.yt);
+      cvP.push(...r.yp);
+    }
+    const byDt = cleanSet.slice().sort(byDate as (a: Record<string, unknown>, b: Record<string, unknown>) => number);
+    const sp = Math.floor(byDt.length * 0.7);
+    const wf = runSplit(byDt.slice(0, sp), byDt.slice(sp));
+    return { label, kept, note, cv_auc: +E.calcRocAuc(cvY, cvP).toFixed(3), cv_brier: +E.calcBrier(cvY, cvP).toFixed(3), wf_auc: +E.calcRocAuc(wf.yt, wf.yp).toFixed(3), wf_brier: +E.calcBrier(wf.yt, wf.yp).toFixed(3) };
+  };
+
   const oddsAbl = [
-    E.evaluateOddsCandidate(cleanDated, asOf, medAge, 'Age Only', ['1', 'age'], cfg.odds_cat_k, cfg.odds_l2, false, 'Weak WF separation'),
-    E.evaluateOddsCandidate(cleanDated, asOf, medAge, 'Category EB Only', ['1', 'cat'], cfg.odds_cat_k, cfg.odds_l2, false, 'Misses tenure curve'),
-    E.evaluateOddsCandidate(cleanDated, asOf, medAge, 'Age + Category EB + TVL', ['1', 'age', 'cat', 'tvl'], cfg.odds_cat_k, cfg.odds_l2, false, 'Strong core trio'),
-    E.evaluateOddsCandidate(cleanDated, asOf, medAge, 'Full Odds (Age+Cat+TVL+7d)', oCols, cfg.odds_cat_k, cfg.odds_l2, true, 'Selected: best AUC/Brier'),
+    evaluateOddsCandidate(cleanDated, 'Tenure Only (log + linear)', ['1', 'age_log', 'age_lin'], false, 'Weak WF separation'),
+    evaluateOddsCandidate(cleanDated, 'Category EB Only', ['1', 'cat'], false, 'Misses tenure curve'),
+    evaluateOddsCandidate(cleanDated, 'Tenure + Category EB + TVL', ['1', 'age_log', 'age_lin', 'cat', 'tvl'], false, 'Strong core trio'),
+    evaluateOddsCandidate(cleanDated, 'Full Odds (Tenure+Cat+TVL+7d)', oCols, true, 'Selected: best AUC/Brier'),
   ];
   const p80 = valAbl[3].cv.p80_log10;
 
@@ -166,6 +192,7 @@ function buildRadarPayload(snapshot: {
       age_mult: +(10 ** (vW[3]! * vf[3])).toFixed(3),
       ch_mult: +(10 ** (vW[4]! * vf[4])).toFixed(3),
       conditional_value_usd: cond, token_odds: odds, implied_value_usd: ev, vf,
+      p10_value_usd: 1, p90_value_usd: 2, rank_lo: 1, rank_hi: 1,
     };
   };
 
@@ -173,7 +200,33 @@ function buildRadarPayload(snapshot: {
     .concat(parts.early.map((p: Record<string, unknown>) => scoreOne(p, 'early')));
   scored.sort((a: { implied_value_usd: number; tvl_usd: number; slug: string }, b: { implied_value_usd: number; tvl_usd: number; slug: string }) =>
     b.implied_value_usd - a.implied_value_usd || byTvl(a, b));
-  E.computeBootstrapRanges(scored, liveClean, asOf, medAge, vCols, l2v, p80, cfg);
+
+  // Deterministic 80-draw bootstrap across clean live peers
+  const rng = E.mulberry32(cfg.bootstrap_seed);
+  const Xa = liveClean.map((p: unknown) => E.valueFeatures(p, asOf, medAge, vCols));
+  const ya = liveClean.map((p: { mcap_usd: number }) => Math.log10(p.mcap_usd));
+  const valSamples: number[][] = scored.map(() => []);
+  const rankSamples: number[][] = scored.map(() => []);
+  for (let d = 0; d < cfg.bootstrap_draws; d++) {
+    const Xb = [], yb = [];
+    for (let i = 0; i < liveClean.length; i++) { const k = Math.floor(rng() * liveClean.length); Xb.push(Xa[k]); yb.push(ya[k]); }
+    const wb = E.fitHuberRidge(Xb, yb, cfg.huber_delta, cfg.value_l2, 20);
+    const draw = scored.map((r: { vf: number[]; token_odds: number; tvl_usd: number; slug: string }, idx: number) => {
+      const ev = Math.max(1, Math.round((10 ** E.dot(wb, r.vf)) * (r.token_odds ** cfg.odds_weight)));
+      valSamples[idx]!.push(ev);
+      return { idx, ev, tvl: r.tvl_usd, slug: r.slug };
+    });
+    draw.sort((a: { ev: number; tvl: number; slug: string }, b: { ev: number; tvl: number; slug: string }) => b.ev - a.ev || b.tvl - a.tvl || bySlug(a, b));
+    draw.forEach((item: { idx: number }, r: number) => rankSamples[item.idx]!.push(r + 1));
+  }
+  const spread = Math.min(0.45, p80 * 0.55);
+  scored.forEach((r: { implied_value_usd: number; p10_value_usd: number; p90_value_usd: number; rank_lo: number; rank_hi: number }, i: number) => {
+    const vs = valSamples[i]!.sort((a, b) => a - b), rs = rankSamples[i]!.sort((a, b) => a - b);
+    r.p10_value_usd = Math.max(1, Math.round(Math.min(E.quantile(vs, 0.1), r.implied_value_usd / (10 ** spread))));
+    r.p90_value_usd = Math.max(r.p10_value_usd + 1, Math.round(Math.max(E.quantile(vs, 0.9), r.implied_value_usd * (10 ** spread))));
+    r.rank_lo = Math.round(E.quantile(rs, 0.1));
+    r.rank_hi = Math.round(E.quantile(rs, 0.9));
+  });
 
   const board: Array<Record<string, unknown>> = [];
   const rows: Array<Record<string, unknown>> = [];
