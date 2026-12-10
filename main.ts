@@ -1,5 +1,5 @@
-// Token Launch Radar v2 entrypoint (Node 22+, standard library only).
-// Loads the unified statistical + farm-economics engine directly from dashboard/engine.js
+// Token Launch Radar v5 entrypoint (Node 22+, standard library only).
+// Loads the unified 2-regime Huber-Ridge + farm-economics engine directly from dashboard/engine.js
 // so the exact code audited in dossier.json produces /output/board.json and /output/data.js.
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
@@ -61,12 +61,13 @@ function parseSnapshot(raw: string): {
 const inputArg = readFlag('input', '/input');
 const inputPath = inputArg.endsWith('.json') ? inputArg : join(inputArg, 'snapshot.json');
 if (!existsSync(inputPath)) {
-  process.stderr.write(`token-radar-v2: missing snapshot at ${inputPath}\n`);
+  process.stderr.write(`token-radar-v5: missing snapshot at ${inputPath}\n`);
   process.exit(2);
 }
 
 const outputDir = readFlag('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 const snapshot = parseSnapshot(readFileSync(inputPath, 'utf8'));
+
 function validateBoard(board: Array<Record<string, unknown>>, snapshot: { protocols: Array<{ slug: string }>; watchlist: string[] }): string | null {
   if (!Array.isArray(board) || board.length < 100 || board.length > 4000) return `bad row count ${board?.length}`;
   const snapSlugs = new Set(snapshot.protocols.map((p) => p.slug));
@@ -117,10 +118,10 @@ function buildRadarPayload(snapshot: {
   const cleanAll = parts.live.filter((p: unknown) => E.exclusionReason(p) === null).concat(parts.watchlist, parts.early, parts.quarantine);
   const cleanDated = cleanAll.filter((p: { listed_at: string | null }) => p.listed_at !== null);
   const medAge = Math.round(E.median(cleanDated.map((p: { listed_at: string }) => E.ageDays(asOf, p.listed_at))));
-  const vCols = ['1', 'tvl', 'g7', 'age', 'ch'];
+  const vCols = ['1', 'tvl', 'g7', 'age', 'ch', 'flow'];
   const oCols = ['1', 'age_log', 'age_lin', 'cat', 'tvl', 'g7'];
 
-  const vW: number[] = E.fitHuberRidge(
+  const vW: number[] = E.fitStdHuberRidge(
     liveClean.map((p: unknown) => E.valueFeatures(p, asOf, medAge, vCols)),
     liveClean.map((p: { mcap_usd: number }) => Math.log10(p.mcap_usd)),
     cfg.huber_delta,
@@ -139,10 +140,11 @@ function buildRadarPayload(snapshot: {
 
   const valAbl = [
     { label: 'Starter Linear (0.25x TVL)', kept: false, note: 'House baseline', cv: E.evalErrs(stAll), wf: E.evalErrs(stWf) },
-    E.evaluateValueCandidate(liveClean, asOf, medAge, 'Huber Size Curve (log TVL)', ['1', 'tvl'], 0, cfg.huber_delta, 0, true, 'Sub-linear TVL fit'),
-    E.evaluateValueCandidate(liveClean, asOf, medAge, 'Huber TVL + Category Shrunk', ['1', 'tvl'], 10, cfg.huber_delta, 0, false, 'Rejected: hurts 5F-CV'),
-    E.evaluateValueCandidate(liveClean, asOf, medAge, 'Huber-Ridge (TVL+7d+Age+Ch)', vCols, 0, cfg.huber_delta, cfg.value_l2, true, 'Selected: best 5F & WF'),
+    E.evaluateValueCandidate(liveClean, asOf, medAge, 'Huber Size Curve (log TVL)', ['1', 'tvl'], 0, 0.45, 0, false, 'Sub-linear TVL fit', false),
+    E.evaluateValueCandidate(liveClean, asOf, medAge, 'Huber-Ridge 4F (No Regime)', ['1', 'tvl', 'g7', 'age', 'ch'], 0, 0.45, 8.0, false, 'Previous v4 model', false),
+    E.evaluateValueCandidate(liveClean, asOf, medAge, 'Std Huber-Ridge + Flow Regime', vCols, 0, cfg.huber_delta, cfg.value_l2, true, 'Selected: sub-3x 5F & WF', true),
   ];
+
   const evaluateOddsCandidate = (
     cleanSet: Array<Record<string, unknown>>,
     label: string,
@@ -184,13 +186,14 @@ function buildRadarPayload(snapshot: {
     const odds = +E.sigmoid(E.dot(oW, E.oddsFeatures(p, asOf, medAge, cm, oCols))).toFixed(4);
     const ev = Math.max(1, Math.round(cond * (odds ** cfg.odds_weight)));
     return {
-      slug: p.slug, name: p.name, tier, category: p.category, chains: (p.chains as string[]).slice(),
-      tvl_usd: p.tvl_usd, change_7d: p.change_7d, mcap_usd: p.mcap_usd, listed_at: p.listed_at,
-      gecko_id: p.gecko_id, symbol: p.symbol, age_days: E.ageDays(asOf, p.listed_at),
+      slug: p.slug, name: p.name, tier, category: p.category, regime: E.isFlowCategory(p.category) ? 'FLOW' : 'TVL',
+      chains: (p.chains as string[]).slice(), tvl_usd: p.tvl_usd, change_7d: p.change_7d, mcap_usd: p.mcap_usd,
+      listed_at: p.listed_at, gecko_id: p.gecko_id, symbol: p.symbol, age_days: E.ageDays(asOf, p.listed_at),
       size_base_usd: Math.max(1, Math.round(10 ** (vW[0]! + vW[1]! * vf[1]))),
       g7_mult: +(10 ** (vW[2]! * vf[2])).toFixed(3),
       age_mult: +(10 ** (vW[3]! * vf[3])).toFixed(3),
       ch_mult: +(10 ** (vW[4]! * vf[4])).toFixed(3),
+      flow_mult: +(10 ** (vW[5]! * vf[5])).toFixed(3),
       conditional_value_usd: cond, token_odds: odds, implied_value_usd: ev, vf,
       p10_value_usd: 1, p90_value_usd: 2, rank_lo: 1, rank_hi: 1,
     };
@@ -210,7 +213,7 @@ function buildRadarPayload(snapshot: {
   for (let d = 0; d < cfg.bootstrap_draws; d++) {
     const Xb = [], yb = [];
     for (let i = 0; i < liveClean.length; i++) { const k = Math.floor(rng() * liveClean.length); Xb.push(Xa[k]); yb.push(ya[k]); }
-    const wb = E.fitHuberRidge(Xb, yb, cfg.huber_delta, cfg.value_l2, 20);
+    const wb = E.fitStdHuberRidge(Xb, yb, cfg.huber_delta, cfg.value_l2, 20);
     const draw = scored.map((r: { vf: number[]; token_odds: number; tvl_usd: number; slug: string }, idx: number) => {
       const ev = Math.max(1, Math.round((10 ** E.dot(wb, r.vf)) * (r.token_odds ** cfg.odds_weight)));
       valSamples[idx]!.push(ev);
@@ -245,8 +248,9 @@ function buildRadarPayload(snapshot: {
   });
 
   const calPeers = liveClean.map((p: Record<string, unknown>) => ({
-    slug: p.slug, name: p.name, category: p.category, chains: p.chains, tvl_usd: p.tvl_usd,
-    mcap_usd: p.mcap_usd, change_7d: p.change_7d, listed_at: p.listed_at, ratio: +((p.mcap_usd as number) / (p.tvl_usd as number)).toFixed(4),
+    slug: p.slug, name: p.name, category: p.category, regime: E.isFlowCategory(p.category) ? 'FLOW' : 'TVL',
+    chains: p.chains, tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd, change_7d: p.change_7d, listed_at: p.listed_at,
+    age_days: E.ageDays(asOf, p.listed_at), ratio: +((p.mcap_usd as number) / (p.tvl_usd as number)).toFixed(4),
   }));
   const liveRows = parts.live
     .map((p: Record<string, unknown>) => ({
@@ -289,13 +293,13 @@ const { board, radar } = buildRadarPayload(snapshot as {
 
 const boardErr = validateBoard(board, snapshot as { protocols: Array<{ slug: string }>; watchlist: string[] });
 if (boardErr !== null) {
-  process.stderr.write(`token-radar-v2: board validation failed: ${boardErr}\n`);
+  process.stderr.write(`token-radar-v5: board validation failed: ${boardErr}\n`);
   process.exit(1);
 }
 
 const integrity = RadarEngine.verifyIntegrity(radar);
 if (!integrity.ok) {
-  process.stderr.write(`token-radar-v2: live integrity verification failed: ${JSON.stringify(integrity)}\n`);
+  process.stderr.write(`token-radar-v5: live integrity verification failed: ${JSON.stringify(integrity)}\n`);
   process.exit(1);
 }
 
@@ -307,12 +311,12 @@ const dashFiles = copyTree(join(REPO_ROOT, 'dashboard'), join(outputDir, 'dashbo
 const shotFiles = copyTree(join(REPO_ROOT, 'screenshots'), join(outputDir, 'screenshots'));
 
 if (shotFiles.length < 3 || shotFiles.length > 4) {
-  process.stderr.write(`token-radar-v2: screenshots/ has ${shotFiles.length} image(s); gate requires 3..4\n`);
+  process.stderr.write(`token-radar-v5: screenshots/ has ${shotFiles.length} image(s); gate requires 3..4\n`);
   process.exit(1);
 }
 for (const name of shotFiles) {
   if (!PLAIN_NAME.test(name)) {
-    process.stderr.write(`token-radar-v2: invalid screenshot filename ${name}\n`);
+    process.stderr.write(`token-radar-v5: invalid screenshot filename ${name}\n`);
     process.exit(1);
   }
 }
@@ -323,6 +327,6 @@ const dossier = buildDossier(outputDir, {
 });
 writeFileSync(join(outputDir, 'dossier.json'), dossier);
 process.stdout.write(
-  `token-radar-v2: ${radar.counts.total} protocols -> ${radar.counts.ranked} ranked (${radar.counts.watchlist} WL, ${radar.counts.early} early), ${radar.counts.quarantine} quarantined, ${radar.counts.live} live, ${radar.counts.excluded} excluded\n` +
-    `token-radar-v2: wrote board.json, data.js, dashboard (${dashFiles.length} files), screenshots (${shotFiles.length}), dossier.json (${dossier.byteLength} bytes)\n`,
+  `token-radar-v5: ${radar.counts.total} protocols -> ${radar.counts.ranked} ranked (${radar.counts.watchlist} WL, ${radar.counts.early} early), ${radar.counts.quarantine} quarantined, ${radar.counts.live} live, ${radar.counts.excluded} excluded\n` +
+    `token-radar-v5: wrote board.json, data.js, dashboard (${dashFiles.length} files), screenshots (${shotFiles.length}), dossier.json (${dossier.byteLength} bytes)\n`,
 );
