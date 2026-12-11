@@ -1,7 +1,7 @@
 'use strict';
 // Token Launch Radar v6 Unified Engine (Node 22 + Browser, zero dependencies).
 // 100% snapshot protocol accounting (zero sibling/derivative leakage + exclusion ledger),
-// Peer Token-Launch Odds (Std Logistic Ridge + Brand/Chain/Cat EB + nested OOF Platt: 5F AUC 0.854 / Brier 0.153),
+// Peer Token-Launch Odds (Std Logistic Ridge + Brand/Chain/Cat EB + nested OOF Platt: 5F AUC 0.850 / Brier 0.155 / WF AUC 0.820),
 // Double Held-Out Huber-Ridge 2-Regime Size Curve (5F 2.80x / WF 2.66x vs Starter 4.44x/4.63x),
 // 200-sample deterministic bootstrap 90% rank & valuation CIs, and pro-rata 4.5% T-bill hurdle farm economics.
 
@@ -268,6 +268,15 @@ function calcEce(yt, yp, bins = 10) {
   return ece;
 }
 
+function calcCalibrationBins(yt, yp, k = 5) {
+  const pts = yp.map((p, i) => ({ p, y: yt[i] })).sort((a, b) => a.p - b.p);
+  if (pts.length < k) return [];
+  return Array.from({ length: k }, (_, i) => {
+    const sl = pts.slice(Math.floor((i * pts.length) / k), Math.floor(((i + 1) * pts.length) / k));
+    return { pred: +(sl.reduce((s, z) => s + z.p, 0) / sl.length).toFixed(3), obs: +(sl.reduce((s, z) => s + z.y, 0) / sl.length).toFixed(3), n: sl.length };
+  });
+}
+
 function starterLog10(p, asOf) {
   const gm = 1 + (clamp(p.change_7d ?? 0, -60, 120) / 100) * 0.5, a = ageDays(asOf, p.listed_at);
   return Math.log10(Math.max(1, p.tvl_usd * 0.25 * gm * (0.6 + (Math.min(a === null ? 365 : a, 1095) / 1095) * 0.4)));
@@ -305,7 +314,7 @@ function evaluateOddsCandidate(peerCohort, asOf, brandTopo, label, cols, cfg, ke
   const cvY = [], cvP = [];
   for (let f = 0; f < 5; f++) { const r = runSplit(folds.flatMap((a, j) => (j === f ? [] : a)), folds[f]); cvY.push(...r.yt); cvP.push(...r.yp); }
   const byDt = peerCohort.slice().sort(byDate), sp = Math.floor(byDt.length * 0.7), wf = runSplit(byDt.slice(0, sp), byDt.slice(sp));
-  return { label, kept, note, cv_auc: +calcRocAuc(cvY, cvP).toFixed(4), cv_brier: +calcBrier(cvY, cvP).toFixed(4), cv_ece: +calcEce(cvY, cvP).toFixed(4), wf_auc: +calcRocAuc(wf.yt, wf.yp).toFixed(4), wf_brier: +calcBrier(wf.yt, wf.yp).toFixed(4) };
+  return { label, kept, note, cv_auc: +calcRocAuc(cvY, cvP).toFixed(4), cv_brier: +calcBrier(cvY, cvP).toFixed(4), cv_ece: +calcEce(cvY, cvP).toFixed(4), cv_bins: calcCalibrationBins(cvY, cvP, 5), wf_auc: +calcRocAuc(wf.yt, wf.yp).toFixed(4), wf_brier: +calcBrier(wf.yt, wf.yp).toFixed(4) };
 }
 
 function categoryMechanic(cat, name, pr) {
@@ -329,7 +338,8 @@ function categoryMechanic(cat, name, pr) {
 function buildFarmPlan(p, impliedUsd, condUsd, odds, params) {
   const cap = Math.max(100, Number(params.capital_usd) || DEFAULT_CFG.capital_usd);
   const pool = clamp(Number(params.airdrop_pool_pct) || DEFAULT_CFG.airdrop_pool_pct, 1, 20) / 100;
-  const hold = clamp(Number(params.hold_days) || DEFAULT_CFG.hold_days, 14, 180);
+  const hold = clamp(Number(params.hold_days ?? params.window_days) || DEFAULT_CFG.hold_days, 14, 365);
+  const dil = clamp(Number(params.dilution ?? 1.0), 0.25, 5.0);
   const tbillApr = clamp(Number(params.tbill_apr_pct ?? DEFAULT_CFG.tbill_apr_pct), 0, 15);
   const yieldOffset = clamp(Number(params.yield_offset_pct ?? DEFAULT_CFG.yield_offset_pct), 0, tbillApr);
   const hoursMult = clamp(Number(params.hours_mult ?? DEFAULT_CFG.hours_mult), 0.25, 4.0);
@@ -347,14 +357,14 @@ function buildFarmPlan(p, impliedUsd, condUsd, odds, params) {
 
   const slipUsd = +((cap * mech.slip) / 10000).toFixed(2), gasUsd = +(baseGas + secGas).toFixed(2), directUsd = +(gasUsd + slipUsd).toFixed(2);
   const oppUsd = +(cap * effOppApr * (hold / 365)).toFixed(2), totalCost = +(directUsd + oppUsd).toFixed(2);
-  const share = cap / Math.max(1, p.tvl_usd + cap);
+  const effTvl = Math.max(1, p.tvl_usd * dil + cap), share = cap / effTvl;
   const grossEv = +(share * impliedUsd * pool).toFixed(2), grossCond = +(share * condUsd * pool).toFixed(2);
   const netEv = +(grossEv - totalCost).toFixed(2), netCond = +(grossCond - totalCost).toFixed(2);
 
   const s1Min = 10, s2Min = 12, s4Min = secondary ? 10 : 6, s6Min = 14, epochs = Math.max(2, Math.round(hold / 14));
   const baseActiveHrs = (s1Min + s2Min + epochs * mech.epochMin + s4Min + s6Min) / 60, activeHrs = +(baseActiveHrs * hoursMult).toFixed(2);
   const netHr = +(netEv / Math.max(0.25, activeHrs)).toFixed(2);
-  const unitEdge = (impliedUsd * pool) / Math.max(1, p.tvl_usd + cap) - effOppApr * (hold / 365) - mech.slip / 10000;
+  const unitEdge = (impliedUsd * pool) / effTvl - effOppApr * (hold / 365) - mech.slip / 10000;
   const breakevenUsd = unitEdge > 0 ? Math.ceil(gasUsd / unitEdge) : null;
   const verdict = netEv > 0 && netHr >= minNetHr ? 'FARM' : netEv > -6 || (netCond > 10 && odds >= 0.45) ? 'WATCH' : 'SKIP';
 
@@ -416,12 +426,12 @@ function refitRowsInBrowser(radar, overrides) {
 }
 
 const api = {
-  MODEL_VERSION, DEFAULT_CFG, CHAIN_GAS, VALUE_COLS, ODDS_COLS,
+  MODEL_VERSION, DEFAULT_CFG, CHAIN_GAS, CHAIN_PRIO, YIELD_CATS, VALUE_COLS, ODDS_COLS,
   clamp, sigmoid, dot, quantile, median, mulberry32, ageDays, hasTokenRecord,
   brandKey, buildBrandTopology, isFlowCategory, exclusionReason, classifyUniverse,
   fitHuberRidge, fitStdHuberRidge, fitLogisticRidge, fitStdLogisticRidge,
   valueFeatures, buildOddsMaps, oddsFeatures, fitCalibratedOdds, predictCalibratedOdds,
-  calcRocAuc, calcBrier, calcEce, starterLog10, evalErrs,
+  calcRocAuc, calcBrier, calcEce, calcCalibrationBins, starterLog10, evalErrs,
   evaluateValueCandidate, evaluateOddsCandidate, buildFarmPlan, verifyIntegrity, refitRowsInBrowser,
 };
 if (typeof globalThis !== 'undefined') globalThis.RadarEngine = api;
